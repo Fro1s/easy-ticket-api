@@ -1,10 +1,13 @@
 export interface ExistingOrderItem {
+  sectorId: string;
+  qty: number;
   batchId: string;
   ticketsPerUnit: number;
 }
 
 export interface RequestedItem {
   sectorId: string;
+  qty: number;
   batchId?: string;
 }
 
@@ -15,6 +18,7 @@ export interface RequestedItem {
  * trocou avulso → combo), o pedido antigo é descartado e um novo é criado.
  *
  * Regras:
+ * - Setor e quantidade precisam ser os mesmos.
  * - Request sem `batchId` (avulso) casa com um item existente avulso
  *   (`ticketsPerUnit <= 1`).
  * - Request com `batchId` (combo) casa só com um item existente que tem
@@ -29,10 +33,13 @@ export function existingOrderMatchesRequest(
 
   const remaining = [...existing];
   for (const req of requested) {
-    const idx = remaining.findIndex((e) =>
-      req.batchId != null
-        ? e.batchId === req.batchId
-        : (e.ticketsPerUnit ?? 1) <= 1,
+    const idx = remaining.findIndex(
+      (e) =>
+        e.sectorId === req.sectorId &&
+        e.qty === req.qty &&
+        (req.batchId != null
+          ? e.batchId === req.batchId
+          : (e.ticketsPerUnit ?? 1) <= 1),
     );
     if (idx === -1) return false;
     remaining.splice(idx, 1);
