@@ -5,9 +5,11 @@ import {
   PaymentsProvider,
 } from '../payments.types';
 import { PaymentMethod } from '../../common/enums/payment-method.enum';
-import { buildPixBrCode } from '../lib/build-pix-brcode';
-
-const EXPIRES_IN_MS = 30 * 60_000;
+import { buildEventPixCode } from '../lib/build-event-pix-code';
+import {
+  MANUAL_CONFIRMATION_TTL_MS,
+  MANUAL_PIX_PAYMENT_PREFIX,
+} from '../../orders/lib/reservation';
 
 /**
  * Generates a static BR-Code (PIX copy-paste) using the event's configured PIX
@@ -28,22 +30,21 @@ export class ManualPixProvider implements PaymentsProvider {
       throw new BadRequestException('event has no PIX key configured');
     }
 
-    const copyPaste = buildPixBrCode({
-      key: event.pixKey,
-      keyType: event.pixKeyType,
-      holderName: event.pixHolderName ?? 'EASY TICKET',
-      city: event.venueCity ?? 'SAO PAULO',
-      amountCents: input.totalCents,
-      txid: input.orderId,
+    const copyPaste = buildEventPixCode({
+      orderId: input.orderId,
+      totalCents: input.totalCents,
+      event: { ...event, pixKey: event.pixKey },
     });
 
     return {
       provider: this.name,
-      paymentId: `manual_${input.orderId}`,
+      paymentId: `${MANUAL_PIX_PAYMENT_PREFIX}${input.orderId}`,
       method: PaymentMethod.PIX,
       status: 'PENDING',
       copyPaste,
-      expiresAt: new Date(Date.now() + EXPIRES_IN_MS).toISOString(),
+      expiresAt: new Date(
+        Date.now() + MANUAL_CONFIRMATION_TTL_MS,
+      ).toISOString(),
     };
   }
 }

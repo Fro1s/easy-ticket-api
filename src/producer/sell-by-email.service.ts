@@ -10,6 +10,10 @@ import { DataSource, Repository } from 'typeorm';
 import { createId } from '@paralleldrive/cuid2';
 import { createHash } from 'node:crypto';
 import * as QRCode from 'qrcode';
+import {
+  MANUAL_CONFIRMATION_TTL_MS,
+  RESERVATION_TTL_MS,
+} from '../orders/lib/reservation';
 import { Order } from '../orders/entities/order.entity';
 import { OrderItem } from '../orders/entities/order-item.entity';
 import { Sector } from '../events/entities/sector.entity';
@@ -29,7 +33,6 @@ import { PaymentProvider } from '../common/enums/payment-provider.enum';
 import { buildPixBrCode } from '../payments/lib/build-pix-brcode';
 import { validateAttendees } from '../orders/lib/validate-attendees';
 
-const RESERVATION_TTL_MS = 10 * 60_000;
 const CLAIM_TOKEN_TTL_MS = 24 * 60 * 60_000;
 
 interface TxResult {
@@ -222,7 +225,10 @@ export class SellByEmailService {
         order.totalCents = totalCents;
         order.paymentMethod = null;
         order.paymentId = externalId;
-        order.reservedUntil = new Date(Date.now() + RESERVATION_TTL_MS);
+        order.reservedUntil = new Date(
+          Date.now() +
+            (markPaid ? RESERVATION_TTL_MS : MANUAL_CONFIRMATION_TTL_MS),
+        );
         order.paidAt = null;
         const item = new OrderItem();
         item.id = createId();

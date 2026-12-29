@@ -10,6 +10,7 @@ import { createId } from '@paralleldrive/cuid2';
 import { Event } from '../events/entities/event.entity';
 import { Sector } from '../events/entities/sector.entity';
 import { Batch } from '../events/entities/batch.entity';
+import { isAwaitingManualConfirmation } from '../orders/lib/reservation';
 import { Order } from '../orders/entities/order.entity';
 import { OrderItem } from '../orders/entities/order-item.entity';
 import { Venue } from '../venues/entities/venue.entity';
@@ -248,7 +249,9 @@ export class ProducerEventsService {
     const platformFeeCents = Math.round(
       grossRevenueCents * Number(event.platformFeeRate),
     );
-    const netCents = grossRevenueCents - platformFeeCents;
+    // A taxa é somada ao total de quem compra (ver OrdersService.create), então
+    // o produtor recebe o preço cheio do ingresso.
+    const netCents = grossRevenueCents;
 
     // Conta pedidos PENDING sem charge no gateway (origem manual/sell-by-email),
     // independente do paymentProvider do evento. Eventos em Abacate ainda podem
@@ -260,7 +263,7 @@ export class ProducerEventsService {
       .where('s.eventId = :eventId', { eventId: event.id })
       .andWhere('o.status = :status', { status: OrderStatus.PENDING })
       .andWhere('o.reservedUntil > NOW()')
-      .andWhere('o.paymentId IS NULL')
+      .andWhere("(o.paymentMethod IS NULL OR o.paymentId LIKE 'manual\\_%')")
       .getCount();
     const ticketsValidated = await this.dataSource
       .getRepository(Ticket)
@@ -346,8 +349,7 @@ export class ProducerEventsService {
         // A taxa da plataforma é receita da plataforma: só ADMIN pode defini-la.
         // Para PRODUCER o valor enviado é ignorado e o default do banco (0.025)
         // é aplicado.
-        ...(currentUser.role === Role.ADMIN &&
-        dto.platformFeeRate !== undefined
+        ...(currentUser.role === Role.ADMIN && dto.platformFeeRate !== undefined
           ? { platformFeeRate: dto.platformFeeRate }
           : {}),
       });
@@ -574,7 +576,9 @@ export class ProducerEventsService {
         // por vendedor (que são sempre offline/manual). Usa paymentMethod como
         // sinal porque sell-by-email reusa paymentId como chave de idempotência.
         isManualPending:
-          o.status === OrderStatus.PENDING && o.paymentMethod === null,
+          o.status === OrderStatus.PENDING &&
+          (o.paymentMethod === null ||
+            isAwaitingManualConfirmation(o.paymentId)),
       }));
 
     return { items, total: totalCount, page, pageSize };

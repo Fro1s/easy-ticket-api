@@ -24,6 +24,13 @@ import { UpdateOrderAttendeesDto } from './dto/attendee.dto';
 import { validateAttendees } from './lib/validate-attendees';
 import { existingOrderMatchesRequest } from './lib/order-reuse';
 import {
+  isAwaitingManualConfirmation,
+  MANUAL_PIX_PAYMENT_PREFIX,
+  RESERVATION_TTL_MS,
+  reservedUntilAfterCharge,
+} from './lib/reservation';
+import { buildEventPixCode } from '../payments/lib/build-event-pix-code';
+import {
   SweepState,
   afterSweep,
   shouldSweep,
@@ -49,7 +56,6 @@ import { normalizeBrPhone } from '../whatsapp/lib/normalize-phone';
 import { User } from '../users/entities/user.entity';
 import * as QRCode from 'qrcode';
 
-const RESERVATION_TTL_MS = 10 * 60_000;
 /**
  * Intervalo máximo entre duas varreduras que consultam o banco, mesmo com o
  * estado em memória dizendo que não há nada a expirar. É a rede de segurança
@@ -205,47 +211,52 @@ export class OrdersService {
       // expirado) para este evento, reusa ele em vez de criar outro. Sem isso,
       // cada clique em "Ir para pagamento" gerava um pedido novo — a origem do
       // monte de pendentes órfãos.
-      const existing = await orderRepo
+      const pending = await orderRepo
         .createQueryBuilder('o')
         .innerJoin('o.items', 'oi')
         .innerJoin('oi.sector', 's')
+        .select('o.id')
         .where('o.userId = :userId', { userId })
         .andWhere('o.status = :status', { status: OrderStatus.PENDING })
         .andWhere('o.reservedUntil > NOW()')
         .andWhere('s.eventId = :eventId', { eventId: event.id })
-        .orderBy('o.createdAt', 'DESC')
-        .getOne();
-      if (existing) {
-        const full = await orderRepo.findOne({
-          where: { id: existing.id },
+        .getMany();
+      if (pending.length) {
+        const pendingOrders = await orderRepo.find({
+          where: { id: In(pending.map((o) => o.id)) },
           relations: { items: { sector: { event: { venue: true } } } },
+          order: { createdAt: 'DESC' },
         });
-        if (full) {
-          // Só reusa se o pedido pendente representa a MESMA seleção (mesmo
-          // lote/combo). Se o usuário trocou (ex.: avulso → combo), o pedido
-          // antigo é cancelado para liberar a reserva e seguimos criando o novo.
-          const existingBatches = await mgr.getRepository(Batch).find({
-            where: { id: In(full.items.map((it) => it.batchId)) },
-          });
-          const tpuByBatchId = new Map(
-            existingBatches.map((b) => [b.id, b.ticketsPerUnit ?? 1]),
-          );
-          const matches = existingOrderMatchesRequest(
-            full.items.map((it) => ({
+        const pendingBatches = await mgr.getRepository(Batch).find({
+          where: {
+            id: In(pendingOrders.flatMap((o) => o.items.map((i) => i.batchId))),
+          },
+        });
+        const tpuByBatchId = new Map(
+          pendingBatches.map((b) => [b.id, b.ticketsPerUnit ?? 1]),
+        );
+        const same = pendingOrders.find((o) =>
+          existingOrderMatchesRequest(
+            o.items.map((it) => ({
+              sectorId: it.sectorId,
+              qty: it.qty,
               batchId: it.batchId,
               ticketsPerUnit: tpuByBatchId.get(it.batchId) ?? 1,
             })),
-            dto.items.map((it) => ({
-              sectorId: it.sectorId,
-              batchId: it.batchId,
-            })),
-          );
-          if (matches) {
-            const ev = full.items[0].sector.event;
-            const secs = full.items.map((it) => it.sector).filter(Boolean);
-            return this.serialize(full, ev, secs, mgr);
-          }
-          await this.cancelPendingOrderTx(mgr, full);
+            dto.items,
+          ),
+        );
+        if (same) {
+          const ev = same.items[0].sector.event;
+          const secs = same.items.map((it) => it.sector).filter(Boolean);
+          return this.serialize(same, ev, secs, mgr);
+        }
+        // A pessoa trocou a seleção: libera a reserva antiga. Pedido com Pix
+        // manual já gerado fica de pé, porque pode ter sido pago e só o
+        // organizador sabe.
+        for (const o of pendingOrders) {
+          if (isAwaitingManualConfirmation(o.paymentId)) continue;
+          await this.cancelPendingOrderTx(mgr, o);
         }
       }
 
@@ -587,6 +598,12 @@ export class OrdersService {
     });
     paymentCacheSet(order.id, charge);
 
+    order.reservedUntil = reservedUntilAfterCharge({
+      current: order.reservedUntil,
+      previousPaymentId: order.paymentId,
+      newPaymentId: charge.paymentId,
+      now: new Date(),
+    });
     order.paymentMethod = dto.method;
     order.paymentId = charge.paymentId;
     await this.dataSource.getRepository(Order).save(order);
@@ -1197,6 +1214,24 @@ export class OrdersService {
     let payment: OrderPaymentInfo | null = null;
     if (order.paymentMethod && order.paymentId) {
       const cached = paymentCacheGet(order.id);
+      // O código do Pix manual é sempre o mesmo para o pedido. Remontar aqui
+      // mantém o código na tela durante as 24 horas, mesmo depois de o cache
+      // vencer ou de a API reiniciar.
+      const manualPixCode =
+        order.status === OrderStatus.PENDING &&
+        order.paymentId.startsWith(MANUAL_PIX_PAYMENT_PREFIX) &&
+        event.pixKey
+          ? buildEventPixCode({
+              orderId: order.id,
+              totalCents: order.totalCents,
+              event: {
+                pixKey: event.pixKey,
+                pixKeyType: event.pixKeyType,
+                pixHolderName: event.pixHolderName,
+                venueCity: event.venue?.city ?? null,
+              },
+            })
+          : null;
       const pixDiscountCents = 0;
       const fallbackProviderName = (() => {
         try {
@@ -1213,9 +1248,13 @@ export class OrdersService {
           order.status === OrderStatus.PAID
             ? 'PAID'
             : (cached?.status ?? 'PENDING'),
-        copyPaste: cached?.copyPaste ?? null,
+        copyPaste: cached?.copyPaste ?? manualPixCode,
         expiresAt:
-          cached?.expiresAt ?? new Date(Date.now() + 60_000).toISOString(),
+          cached?.expiresAt ??
+          (manualPixCode
+            ? order.reservedUntil
+            : new Date(Date.now() + 60_000)
+          ).toISOString(),
         pixDiscountCents,
         redirectUrl: cached?.redirectUrl ?? null,
       };
